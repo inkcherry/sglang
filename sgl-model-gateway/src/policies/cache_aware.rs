@@ -60,7 +60,10 @@
     during the next eviction cycle.
 */
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -100,6 +103,14 @@ fn tree_key_for_worker(worker: &dyn Worker) -> String {
     )
 }
 
+const SESSION_MAX_IDLE: Duration = Duration::from_secs(4 * 3600);
+
+#[derive(Debug)]
+struct SessionAssignment {
+    worker_url: String,
+    last_access: Instant,
+}
+
 /// Cache-aware routing policy
 ///
 /// Routes requests based on cache affinity when load is balanced,
@@ -113,6 +124,7 @@ pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
     trees: Arc<DashMap<String, Arc<Tree>>>,
     mesh_sync: OptionalMeshSyncManager,
+    sessions: Arc<DashMap<(String, String), SessionAssignment>>,
     _eviction_task: Option<PeriodicTask>,
 }
 
@@ -123,16 +135,20 @@ impl CacheAwarePolicy {
 
     pub fn with_config(config: CacheAwareConfig) -> Self {
         let trees = Arc::new(DashMap::<String, Arc<Tree>>::new());
+        let sessions = Arc::new(DashMap::<(String, String), SessionAssignment>::new());
 
         // Start background eviction thread if configured
         let eviction_task = if config.eviction_interval_secs > 0 {
             let trees_clone = Arc::clone(&trees);
+            let sessions_clone = Arc::clone(&sessions);
             let max_tree_size = config.max_tree_size;
 
             Some(PeriodicTask::spawn(
                 config.eviction_interval_secs,
                 "Eviction",
                 move || {
+                    sessions_clone
+                        .retain(|_, session| session.last_access.elapsed() < SESSION_MAX_IDLE);
                     for tree_ref in trees_clone.iter() {
                         let tree_key = tree_ref.key();
                         let tree = tree_ref.value();
@@ -153,6 +169,7 @@ impl CacheAwarePolicy {
             config,
             trees,
             mesh_sync: None,
+            sessions,
             _eviction_task: eviction_task,
         }
     }
@@ -201,6 +218,8 @@ impl CacheAwarePolicy {
     /// Remove a worker from the tree
     pub fn remove_worker(&self, worker: &dyn Worker) {
         let tree_key = tree_key_for_worker(worker);
+        self.sessions
+            .retain(|(pool, _), session| pool != &tree_key || session.worker_url != worker.url());
         if let Some(tree) = self.trees.get(&tree_key) {
             tree.remove_tenant(worker.url());
         }
@@ -208,6 +227,7 @@ impl CacheAwarePolicy {
 
     /// Remove a worker by URL (removes from all model trees for backward compatibility)
     pub fn remove_worker_by_url(&self, url: &str) {
+        self.sessions.retain(|_, session| session.worker_url != url);
         // Remove from all trees since we don't know which model it belongs to
         for tree_ref in self.trees.iter() {
             tree_ref.value().remove_tenant(url);
@@ -380,11 +400,8 @@ impl CacheAwarePolicy {
 
         Some(min_load_idx)
     }
-}
 
-#[async_trait]
-impl LoadBalancingPolicy for CacheAwarePolicy {
-    async fn select_worker(
+    fn select_worker_impl(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
@@ -447,7 +464,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 workers
                     .iter()
                     .position(|w| w.url() == tenant_url)
-                    .filter(|&idx| workers[idx].is_healthy())
+                    .filter(|idx| healthy_indices.contains(idx))
             } else {
                 // Low cache match: use worker with minimum load. Tie break randomly.
                 // Snapshot load() (live atomic count of load). Without snapshot
@@ -524,6 +541,67 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             Some(healthy_indices[random_idx])
         }
     }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for CacheAwarePolicy {
+    async fn select_worker(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> Option<usize> {
+        let session_id = info.headers.and_then(|headers| {
+            ["x-smg-routing-key", "x-dynamo-session-id"]
+                .iter()
+                .find_map(|name| {
+                    headers
+                        .get(*name)?
+                        .to_str()
+                        .ok()
+                        .filter(|id| !id.is_empty())
+                })
+        });
+        let Some(session_id) = session_id else {
+            return self.select_worker_impl(workers, info);
+        };
+        let healthy = get_healthy_worker_indices(workers);
+        let tree_key = tree_key_for_worker(workers[*healthy.first()?].as_ref());
+        // Serialize first placement for concurrent requests in the same session.
+        let mut session = self
+            .sessions
+            .entry((tree_key.clone(), session_id.to_owned()))
+            .or_insert_with(|| SessionAssignment {
+                worker_url: String::new(),
+                last_access: Instant::now(),
+            });
+        let pinned = healthy.iter().copied().find(|&idx| {
+            workers[idx].url() == session.worker_url
+                && session.last_access.elapsed() < SESSION_MAX_IDLE
+        });
+        session.last_access = Instant::now();
+        if let Some(idx) = pinned {
+            if let Some(text) = info.request_text {
+                if let Some(tree) = self.trees.get(&tree_key) {
+                    tree.insert(text, workers[idx].url());
+                }
+                if let Some(ref mesh_sync) = self.mesh_sync {
+                    let op = TreeOperation::Insert(smg_mesh::tree_ops::TreeInsertOp {
+                        text: text.to_owned(),
+                        tenant: workers[idx].url().to_owned(),
+                    });
+                    let mesh_key = Self::normalize_mesh_model_id(&tree_key);
+                    if let Err(e) = mesh_sync.sync_tree_operation(mesh_key.to_owned(), op) {
+                        warn!("Failed to sync tree insert operation to mesh: {}", e);
+                    }
+                }
+            }
+            workers[idx].increment_processed();
+            return Some(idx);
+        }
+        let idx = self.select_worker_impl(workers, info)?;
+        session.worker_url = workers[idx].url().to_owned();
+        Some(idx)
+    }
 
     fn on_request_complete(&self, worker_url: &str, success: bool) {
         // Could track success rates per worker for more intelligent routing
@@ -560,6 +638,128 @@ impl Default for CacheAwarePolicy {
 mod tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, WorkerType};
+
+    fn session_fixture() -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>, http::HeaderMap) {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers = vec![
+            make_decode("http://w0:8000@0"),
+            make_decode("http://w0:8000@1"),
+        ];
+        policy.init_workers(&workers);
+        policy
+            .trees
+            .get(&tree_key_for_worker(workers[0].as_ref()))
+            .unwrap()
+            .insert("cached prompt", workers[0].url());
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-dynamo-session-id", "session".parse().unwrap());
+        (policy, workers, headers)
+    }
+
+    #[tokio::test]
+    async fn test_session_uses_cache_then_keeps_rank() {
+        for header in ["x-dynamo-session-id", "x-smg-routing-key"] {
+            let (policy, workers, mut headers) = session_fixture();
+            headers.clear();
+            headers.insert(header, "session".parse().unwrap());
+            let mut info = SelectWorkerInfo {
+                request_text: Some("cached prompt"),
+                headers: Some(&headers),
+                ..Default::default()
+            };
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            for _ in 0..100 {
+                workers[0].increment_load();
+            }
+            info.request_text = Some("unrelated prompt");
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            info.headers = None;
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_remaps_unavailable_rank() {
+        for circuit_open in [false, true] {
+            let (policy, workers, headers) = session_fixture();
+            let info = SelectWorkerInfo {
+                request_text: Some("cached prompt"),
+                headers: Some(&headers),
+                ..Default::default()
+            };
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            if circuit_open {
+                for _ in 0..5 {
+                    workers[0].circuit_breaker().record_failure();
+                }
+            } else {
+                workers[0].set_healthy(false);
+            }
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+            workers[0].set_healthy(true);
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_expires_and_worker_removal_invalidates() {
+        let (policy, workers, headers) = session_fixture();
+        let info = SelectWorkerInfo {
+            request_text: Some("cached prompt"),
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        for _ in 0..100 {
+            workers[0].increment_load();
+        }
+        let key = (
+            tree_key_for_worker(workers[0].as_ref()),
+            "session".to_owned(),
+        );
+        policy.sessions.get_mut(&key).unwrap().last_access = Instant::now() - SESSION_MAX_IDLE;
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        policy.remove_worker(workers[1].as_ref());
+        assert!(!policy.sessions.contains_key(&key));
+        policy.add_worker(workers[1].as_ref());
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        policy.remove_worker_by_url(workers[1].url());
+        assert!(!policy.sessions.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn test_session_isolated_by_worker_pool() {
+        let (policy, decode, headers) = session_fixture();
+        let prefill = vec![
+            make_prefill("http://w0:8000@0"),
+            make_prefill("http://w0:8000@1"),
+        ];
+        policy.init_workers(&prefill);
+        policy
+            .trees
+            .get(&tree_key_for_worker(prefill[0].as_ref()))
+            .unwrap()
+            .insert("cached prompt", prefill[1].url());
+        let info = SelectWorkerInfo {
+            request_text: Some("cached prompt"),
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let d = policy.select_worker(&decode, &info).await;
+        let p = policy.select_worker(&prefill, &info).await;
+        assert_eq!(d, Some(0));
+        assert_eq!(p, Some(1));
+        for _ in 0..3 {
+            assert_eq!(policy.select_worker(&decode, &info).await, d);
+            assert_eq!(policy.select_worker(&prefill, &info).await, p);
+        }
+        policy.remove_worker(decode[d.unwrap()].as_ref());
+        assert_eq!(policy.select_worker(&prefill, &info).await, p);
+        assert_eq!(policy.sessions.len(), 1);
+    }
 
     #[tokio::test]
     async fn test_cache_aware_with_balanced_load() {
