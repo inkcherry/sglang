@@ -48,8 +48,8 @@ class MiniLoadBalancer:
         self.prefill_bootstrap_ports = [url[1] for url in router_args.prefill_urls]
         self.decode_urls = router_args.decode_urls
         self.test_external_dp_routing = router_args.test_external_dp_routing
-        self.prefill_dp_size = None
-        self.decode_dp_size = None
+        self.dp_aware = router_args.dp_aware or self.test_external_dp_routing
+        self.dp_sizes = {}
 
     def _validate_router_args(self, router_args: RouterArgs):
         logger.warning(
@@ -74,23 +74,32 @@ class MiniLoadBalancer:
         lb = self
         uvicorn.run(app, host=self.host, port=self.port)
 
-    async def _ensure_dp_sizes(self):
-        if self.prefill_dp_size is not None:
-            return
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"{self.prefill_urls[0]}/server_info") as resp:
-                info = await resp.json()
-                self.prefill_dp_size = len(info.get("internal_states", [1]))
-            async with session.get(f"{self.decode_urls[0]}/server_info") as resp:
-                info = await resp.json()
-                self.decode_dp_size = len(info.get("internal_states", [1]))
-        logger.info(
-            f"[MiniLB] DP sizes: prefill={self.prefill_dp_size}, decode={self.decode_dp_size}"
-        )
+    async def _get_dp_size(self, server):
+        if server not in self.dp_sizes:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout)
+            ) as session:
+                async with session.get(f"{server}/server_info") as resp:
+                    resp.raise_for_status()
+                    info = await resp.json()
+            if "dp_size" in info:
+                size = info["dp_size"] * info.get("attn_dp_size", 1)
+            else:
+                size = len(info.get("internal_states", [1]))
+            if not isinstance(size, int) or size < 1:
+                raise ValueError(f"Invalid DP size from {server}: {size}")
+            self.dp_sizes[server] = size
+            logger.info("[MiniLB] DP size: %s=%s", server, size)
+        return self.dp_sizes[server]
 
-    def _fork_dp_requests(self, request):
-        p_rank = random.randint(0, self.prefill_dp_size - 1)
-        d_rank = random.randint(0, self.decode_dp_size - 1)
+    async def _prepare_dp_requests(self, request, prefill_server, decode_server):
+        if not self.dp_aware:
+            return request, request, None
+        prefill_dp_size, decode_dp_size = await asyncio.gather(
+            self._get_dp_size(prefill_server), self._get_dp_size(decode_server)
+        )
+        p_rank = random.randint(0, prefill_dp_size - 1)
+        d_rank = random.randint(0, decode_dp_size - 1)
 
         prefill_req = request.copy()
         decode_req = request.copy()
@@ -126,6 +135,7 @@ class MiniLoadBalancer:
     def remove_worker(self, worker_url):
         """Drop a server from both routing lists so no new requests are sent to
         it (used to quiesce it before a role switch)."""
+        self.dp_sizes.pop(worker_url, None)
         if worker_url in self.decode_urls:
             self.decode_urls.remove(worker_url)
         if worker_url in self.prefill_urls:
@@ -152,15 +162,13 @@ class MiniLoadBalancer:
     ) -> ORJSONResponse:
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
-        expected_decode_dp_rank = None
-        if self.test_external_dp_routing:
-            await self._ensure_dp_sizes()
-            prefill_req, decode_req, expected_decode_dp_rank = self._fork_dp_requests(
-                modified_request
-            )
-        else:
-            prefill_req = modified_request
-            decode_req = modified_request
+        (
+            prefill_req,
+            decode_req,
+            expected_decode_dp_rank,
+        ) = await self._prepare_dp_requests(
+            modified_request, prefill_server, decode_server
+        )
 
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(
@@ -189,7 +197,7 @@ class MiniLoadBalancer:
             else:
                 ret_json = await decode_response.json()
 
-            if expected_decode_dp_rank is not None:
+            if self.test_external_dp_routing:
                 actual = ret_json.get("meta_info", {}).get("dp_rank")
                 if actual != expected_decode_dp_rank:
                     return ORJSONResponse(
@@ -209,9 +217,14 @@ class MiniLoadBalancer:
     ):
 
         if self.test_external_dp_routing:
-            warnings.warn("--test-external-dp-routing is not supported with streaming")
+            warnings.warn(
+                "--test-external-dp-routing rank validation is not supported with streaming"
+            )
 
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
+        prefill_req, decode_req, _ = await self._prepare_dp_requests(
+            modified_request, prefill_server, decode_server
+        )
 
         async def stream_results():
             async with aiohttp.ClientSession(
@@ -221,8 +234,8 @@ class MiniLoadBalancer:
             ) as session:
                 # Create the tasks for both prefill and decode requests
                 tasks = [
-                    session.post(f"{prefill_server}/{endpoint}", json=modified_request),
-                    session.post(f"{decode_server}/{endpoint}", json=modified_request),
+                    session.post(f"{prefill_server}/{endpoint}", json=prefill_req),
+                    session.post(f"{decode_server}/{endpoint}", json=decode_req),
                 ]
 
                 # Wait for both responses to complete. Since this is streaming, they return immediately.

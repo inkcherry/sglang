@@ -30,6 +30,7 @@ def test_failed_role_switch_restores_only_healthy_worker(monkeypatch, result, re
     worker_url = "http://prefill:8000"
     load_balancer = mini_lb.MiniLoadBalancer.__new__(mini_lb.MiniLoadBalancer)
     load_balancer.timeout = 1
+    load_balancer.dp_sizes = {}
     load_balancer.prefill_urls = [worker_url]
     load_balancer.prefill_bootstrap_ports = [8998]
     load_balancer.decode_urls = ["http://decode:8000"]
@@ -57,6 +58,7 @@ def test_role_switch_forwards_decode_graph_requirements(monkeypatch):
     worker_url = "http://prefill:8000"
     load_balancer = mini_lb.MiniLoadBalancer.__new__(mini_lb.MiniLoadBalancer)
     load_balancer.timeout = 1
+    load_balancer.dp_sizes = {}
     load_balancer.prefill_urls = [worker_url]
     load_balancer.prefill_bootstrap_ports = [8998]
     load_balancer.decode_urls = ["http://decode:8000"]
