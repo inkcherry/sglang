@@ -86,6 +86,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 def _manager(enabled: bool = True) -> MoriKVManager:
     manager = MoriKVManager.__new__(MoriKVManager)
     manager.enable_deferred_decode_kv_release = enabled
+    manager._fabric_staging = False
     manager.request_status = {}
     manager.transfer_lock = threading.Lock()
     manager._abort_ack_lock = threading.Lock()
@@ -275,7 +276,7 @@ class TestMoriAbortAck(DeferredAbortNotificationScenarios, CustomTestCase):
             side_effect=(0.0, 0.002),
         ):
             with self.assertRaises(KeyboardInterrupt):
-                manager._transfer_worker(queue)
+                manager._transfer_worker(queue, 0)
 
         self.assertEqual(manager._staging_outstanding[11], 1)
         self.assertEqual(manager._drain_queue.qsize(), 1)
@@ -293,7 +294,7 @@ class TestMoriAbortAck(DeferredAbortNotificationScenarios, CustomTestCase):
 
         with patch("sglang.srt.disaggregation.mori.conn.logger.exception"):
             with self.assertRaises(KeyboardInterrupt):
-                manager._transfer_worker(queue)
+                manager._transfer_worker(queue, 0)
 
         self.assertNotIn(11, manager._staging_outstanding)
         manager.conclude_failure.assert_called_once()
@@ -425,6 +426,7 @@ class TestMoriFabricStaging(CustomTestCase):
         sender = MoriKVSender.__new__(MoriKVSender)
         sender.kv_mgr, sender.bootstrap_room, sender.curr_idx = manager, 11, 0
         sender._fabric_transfer_tokens = None
+        sender.conclude_state = None
         sender._transfer_num_kv_indices = sender._transfer_num_state_indices = 0
         sender.init(pages, 3)
         return sender
@@ -782,6 +784,7 @@ class TestMoriFabricStaging(CustomTestCase):
             "peer",
         )
         receiver._lifecycle_lock = manager._fabric_staging_rx_lock
+        receiver.conclude_state = None
         entered, finish, clearing, cleared = (threading.Event() for _ in range(4))
 
         def scatter(**kwargs):
