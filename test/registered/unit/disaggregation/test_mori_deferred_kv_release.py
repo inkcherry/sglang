@@ -824,5 +824,6 @@ class TestMoriFabricStaging(CustomTestCase):
             [reply[0] for reply in replies], [FABRIC_CHUNK_ACK, FABRIC_CHUNK_NACK]
         )
 
+
 if __name__ == "__main__":
     unittest.main()
