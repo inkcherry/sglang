@@ -428,6 +428,8 @@ class TestMoriFabricStaging(CustomTestCase):
         sender.kv_mgr, sender.bootstrap_room, sender.curr_idx = manager, 11, 0
         sender._fabric_transfer_tokens = None
         sender.conclude_state = sender._transfer_start_time = None
+        sender._early_send_wait_event = None
+        sender.trace_ctx = MagicMock()
         sender._transfer_num_kv_indices = sender._transfer_num_state_indices = 0
         sender.init(pages, 3)
         return sender
