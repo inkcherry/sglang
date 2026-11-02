@@ -86,6 +86,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 def _manager(enabled: bool = True) -> MoriKVManager:
     manager = MoriKVManager.__new__(MoriKVManager)
     manager.enable_deferred_decode_kv_release = enabled
+    manager._mori_backend = "rdma"
     manager._fabric_staging = False
     manager.request_status = {}
     manager.transfer_lock = threading.Lock()
@@ -426,7 +427,7 @@ class TestMoriFabricStaging(CustomTestCase):
         sender = MoriKVSender.__new__(MoriKVSender)
         sender.kv_mgr, sender.bootstrap_room, sender.curr_idx = manager, 11, 0
         sender._fabric_transfer_tokens = None
-        sender.conclude_state = None
+        sender.conclude_state = sender._transfer_start_time = None
         sender._transfer_num_kv_indices = sender._transfer_num_state_indices = 0
         sender.init(pages, 3)
         return sender
