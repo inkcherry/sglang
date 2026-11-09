@@ -8,7 +8,7 @@ hand-written bit twiddle, and it had two: the whole top exponent segment saturat
 to the max normal, and the binade under the min subnormal flushed to zero instead of
 rounding up to it. Both are pinned below.
 
-gfx950 only. gfx942 still runs the software cast, bugs and all, because the
+gfx950 and gfx1250 only. gfx942 still runs the software cast, bugs and all, as the
 instruction cannot produce the fnuz bytes that arch writes; that one needs its own fix.
 The reference is torch's own cast.
 """
@@ -19,7 +19,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.deepseek_v4.fp8_cvt import cvt_fp8_e4m3
 from sglang.test.test_utils import CustomTestCase
@@ -69,8 +69,8 @@ def _as_bytes(x):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and is_hip() and is_gfx95_supported(),
-    "the gfx95 path of pack_fp8 is what this pins",
+    torch.cuda.is_available() and (is_gfx95_supported() or is_gfx1250_supported()),
+    "the hardware path of pack_fp8 is what this pins",
 )
 class TestDsv4Fp8Cast(CustomTestCase):
     def test_matches_torch_over_the_whole_range(self):
