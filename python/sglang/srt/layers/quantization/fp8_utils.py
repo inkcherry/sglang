@@ -912,10 +912,13 @@ def _unsupported_mxfp8_linear(*args, **kwargs) -> torch.Tensor:
 
 
 def resolve_block_fp8_mxfp8_backend() -> Mxfp8DenseGemmBackend:
-    """The MXFP8 backend (FlashInfer on CUDA, gfx950 on ROCm) a 32-wide-K ue8m0
+    """The MXFP8 backend (FlashInfer on CUDA, gfx950/gfx1250 on ROCm) a 32-wide-K ue8m0
     block-fp8 weight can run on."""
     backend = get_fp8_gemm_runner_backend()
     # the Triton block kernel's ue8m0 activation quant is CUDA-only, so gfx950 takes an MXFP8 route
+    if _is_hip and _is_gfx1250_supported:
+        # only the Triton dot_scaled kernel also lowers to gfx1250's scaled WMMA
+        return Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
     if _is_hip and _is_gfx95_supported:
         if backend.is_triton():
             return Mxfp8DenseGemmBackend.GFX95_DOT_SCALED

@@ -705,6 +705,19 @@ def aiter_fp4_paged_mqa_logits(
             workspace = prepare_opus_fp4_workspace(
                 page_table, c4_seq_lens, page_table_bucket=page_table_bucket
             )
+        if q_scale.dim() == 5:
+            # FlyDSL query scales [t, 0, c, h % 16, h // 16] -> natural [t, h, c]; the producers
+            # zero the slots past H, which pad the heads to the OPUS kernel's H=64
+            q_scale = (
+                q_scale.view(num_tokens, 4, 16, 4)
+                .permute(0, 3, 2, 1)
+                .reshape(num_tokens, 64, 4)
+                .contiguous()
+            )
+            pad = 64 - q_fp4.shape[1]
+            if pad:
+                q_fp4 = torch.nn.functional.pad(q_fp4, (0, 0, 0, pad))
+                weights = torch.nn.functional.pad(weights, (0, pad))
         # Only in-window cells are written; the length-aware top-k reads no others.
         logits = _alloc_logits(
             num_tokens, workspace.max_seq_len, q_fp4.device, is_decode

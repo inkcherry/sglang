@@ -3,6 +3,7 @@
 /// the slot axis transposed as a 16 x 4 tile -- the bytes `store_fp4_index_k_cache_split` writes.
 /// With kPage8 the same bytes of a page hold eight 8-slot pages in aiter's row-group layout
 /// (`pack_kv_cache(page_size=8)`): payload `[8, 4 (t % 4), 4 (chunk), 2 (t / 4), 16]`, scales `[8, 4, 8]`.
+/// With kNatural (gfx1250 OPUS) a slot is one row: payload `[npages, kPageSize, 64]`, scales `[npages, kPageSize, 4]`.
 
 #pragma once
 
@@ -33,6 +34,7 @@ template <
     uint32_t kPageSize,
     uint32_t kRatio,
     bool kPage8,
+    bool kNatural,
     typename PosT>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void flash_index_k_split_kernel(
     const IndexKSplitParams params) {
@@ -44,6 +46,7 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void fla
       "the one-warp tiling is specific to a 128-wide row whose second half is the RoPE tail");
   static_assert(kHeadDim == 2 * kWarpThreads * 2, "a lane owns one bf16x2 of each half");
   static_assert(std::has_single_bit(kRatio), "group_pos is derived by masking, so the ratio must be a power of two");
+  static_assert(!(kPage8 && kNatural), "page8 is a FlyDSL row-group layout");
 
   using bf16_vec_t = AlignedVector<bf16x2_t, 1>;
   using fp32_vec_t = AlignedVector<float, 2>;
@@ -84,6 +87,18 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void fla
 
   // slot 0 is reserved: padded graph rows and, at ratio > 1, rows completing no group publish nothing
   if (slot_id <= 0) return;
+  if constexpr (kNatural) {
+    const auto payload_ptr = params.payload + slot_id * (kHeadDim / 2);
+    payload_ptr[lane] = static_cast<uint8_t>(packed.payload[0]);
+    payload_ptr[kWarpThreads + lane] = static_cast<uint8_t>(packed.payload[1]);
+    if (lane % (kWarpThreads / 2) == 0) {
+      const auto scale_ptr = params.scale + slot_id * (kHeadDim / 32);
+      const auto first = lane / (kWarpThreads / 2);
+      scale_ptr[first] = static_cast<uint8_t>(packed.exponent[0]);
+      scale_ptr[2 + first] = static_cast<uint8_t>(packed.exponent[1]);
+    }
+    return;
+  }
   if constexpr (kPage8) {
     constexpr int64_t kP8 = 8;
     const auto page8 = slot_id / kP8;
@@ -120,18 +135,25 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void fla
 }
 
 /// \brief Host side of `flash_index_k_split_kernel`.
-template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, uint32_t kRatio, bool kPage8, bool kUsePDL>
+template <
+    int64_t kHeadDim,
+    int64_t kRopeDim,
+    uint32_t kPageSize,
+    uint32_t kRatio,
+    bool kPage8,
+    bool kNatural,
+    bool kUsePDL>
 struct FlashIndexKSplitKernel {
   static constexpr uint32_t kBlockSize = kFp4RopeWarpsPerCTA * device::kWarpThreads;
 
   template <typename PosT>
   static constexpr auto kernel =
-      flash_index_k_split_kernel<kUsePDL, kHeadDim, kRopeDim, kPageSize, kRatio, kPage8, PosT>;
+      flash_index_k_split_kernel<kUsePDL, kHeadDim, kRopeDim, kPageSize, kRatio, kPage8, kNatural, PosT>;
 
   /// `IndexKKernel::run_index_k`'s arguments, the cache replaced by
   /// \param payload `[npages, 1, 4, kPageSize, 16]` uint8 (the pool's
-  ///        `float4_e2m1fn_x2` buffer viewed as bytes).
-  /// \param scale `[npages, 1, 4, kPageSize]` uint8.
+  ///        `float4_e2m1fn_x2` buffer viewed as bytes), `[npages, kPageSize, 64]` with kNatural.
+  /// \param scale `[npages, 1, 4, kPageSize]` uint8, `[npages, kPageSize, 4]` with kNatural.
   static void
   run(const tvm::ffi::TensorView input,
       const tvm::ffi::TensorView norm_weight,
@@ -155,8 +177,13 @@ struct FlashIndexKSplitKernel {
     auto pos_dtype = SymbolicDType{};
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(pos_dtype).with_device(device_).verify(positions);
     TensorMatcher({N}).with_dtype<int64_t>().with_device(device_).verify(loc);
-    TensorMatcher({P, 1, 4, kPageSize, 16}).with_dtype<uint8_t>().with_device(device_).verify(payload);
-    TensorMatcher({P, 1, 4, kPageSize}).with_dtype<uint8_t>().with_device(device_).verify(scale);
+    if constexpr (kNatural) {
+      TensorMatcher({P, kPageSize, kHeadDim / 2}).with_dtype<uint8_t>().with_device(device_).verify(payload);
+      TensorMatcher({P, kPageSize, kHeadDim / 32}).with_dtype<uint8_t>().with_device(device_).verify(scale);
+    } else {
+      TensorMatcher({P, 1, 4, kPageSize, 16}).with_dtype<uint8_t>().with_device(device_).verify(payload);
+      TensorMatcher({P, 1, 4, kPageSize}).with_dtype<uint8_t>().with_device(device_).verify(scale);
+    }
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
