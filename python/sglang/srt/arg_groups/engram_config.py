@@ -23,7 +23,8 @@ class EngramLookup:
     REDUCE_SCATTER = "reduce_scatter"
     ALL_TO_ALL = "all_to_all"
     PEER_READ = "peer_read"
-    ALL = (AUTO, ALL_REDUCE, REDUCE_SCATTER, ALL_TO_ALL, PEER_READ)
+    PEER_EXCHANGE = "peer_exchange"
+    ALL = (AUTO, ALL_REDUCE, REDUCE_SCATTER, ALL_TO_ALL, PEER_READ, PEER_EXCHANGE)
     # Read as AUTO.
     COLLECTIVE = "collective"
 
@@ -61,6 +62,14 @@ class EngramConfig:
             raise ValueError(
                 "--engram-config: lookup 'peer_read' reads GPU shards; it needs "
                 "placement 'gpu'."
+            )
+        if (
+            config.lookup == EngramLookup.PEER_EXCHANGE
+            and config.replication != EngramReplication.NONE
+        ):
+            raise ValueError(
+                "--engram-config: lookup 'peer_exchange' moves rows between per-rank "
+                "shards; it needs replication 'none'."
             )
         if (
             config.replication == EngramReplication.PER_NODE
