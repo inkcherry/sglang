@@ -101,6 +101,15 @@ against 110 us for the collective path, and 96 tokens per rank 20.6 us.
 `SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS` tokens per rank (default 16384, the prefill chunk)
 takes the collective, as does a batch whose per-rank counts are not known on every rank.
 
+Because an Engram layer's rows depend only on the token ids, not on the hidden state,
+`SGLANG_OPT_ENGRAM_PREFETCH=1` additionally runs every Engram layer's lookup and its key/value
+projection on a side stream at the start of the forward step; each layer then only applies its
+gate. With both, DeepSeek-V4.1-Flash on four gfx1250 GPUs (EP4, DP attention, agentic replay at 64
+concurrent sessions) spent 3.2% less server time per new prefill token and 2.5% less per decode
+step than with `auto`. Prefetching holds every Engram layer's key/value projection from the start
+of the step, one layer more than the in-place lookup holds at a time: on DeepSeek-V4.1-Flash,
+tokens x 25,600 x 2 bytes, about 210 MiB for a 4,096-token prefill chunk.
+
 ## Requirements and limits
 
 - **`placement` `cpu`**: host RAM for the whole table across the node's ranks, and a longer load.
