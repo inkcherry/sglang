@@ -1973,6 +1973,14 @@ class Envs:
     # are read only by _resolve_engram_config.
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # Engram lookup 'peer_exchange': tokens one rank may bring to a lookup; larger
+    # batches take the collective. 16384 is the prefill chunk; the window holds this
+    # many rows a rank.
+    SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS = EnvInt(16384)
+    # Engram lookup 'peer_exchange': look up and project (wkv) every Engram layer's
+    # rows on a side stream at the start of the forward, since they depend on the token
+    # ids only; each layer then only gates. Batches the exchange does not take stay put.
+    SGLANG_OPT_ENGRAM_PREFETCH = EnvBool(False)
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
     # Deprecated for --engram-config "replication".
     SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("per_rank")

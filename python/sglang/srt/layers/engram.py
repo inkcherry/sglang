@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from sglang.kernels.ops.communication.engram_exchange import TableShard
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
     engram_gather,
@@ -82,7 +83,13 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import add_prefix, is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import (
+    add_prefix,
+    is_cuda,
+    is_gfx95_supported,
+    is_gfx1250_supported,
+    is_hip,
+)
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -94,9 +101,9 @@ _is_hip = is_hip()
 
 
 def _cuda_kernels(t: torch.Tensor) -> bool:
-    """True where the Triton kernels apply (CUDA and gfx950); other ROCm GPUs and CPU
-    take the torch paths."""
-    return t.is_cuda and (is_cuda() or is_gfx95_supported())
+    """True where the Triton kernels apply (CUDA, gfx950 and gfx1250); other ROCm GPUs
+    and CPU take the torch paths."""
+    return t.is_cuda and (is_cuda() or is_gfx95_supported() or is_gfx1250_supported())
 
 
 def _is_prime(n: int) -> bool:
@@ -1065,6 +1072,9 @@ class EngramEmbedding(nn.Module):
         config = resolve_engram_config(len(column_bounds) - 1)
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        # Set in finish_load when the DP lookup goes through the peer exchange.
+        self._peer_exchange = None
+        self._exchange_shard: Optional[TableShard] = None
         if config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
             self.peer = _PeerShards(self.rows, dim, get_parallel().tp_group)
             weight, scale = self.peer.views()
@@ -1147,6 +1157,14 @@ class EngramEmbedding(nn.Module):
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
             self.host_table.finish_load(label)
+        if self.lookup == EngramLookup.PEER_EXCHANGE:
+            if self.column_sharded_under_dp:
+                self._enable_peer_exchange()
+            else:
+                logger.warning(
+                    "Engram lookup peer_exchange: these shards do not split by whole "
+                    "hash columns in GPU-readable memory; the collective stays."
+                )
 
     def forward(
         self,
@@ -1266,11 +1284,99 @@ class EngramEmbedding(nn.Module):
         )
         return out
 
+    def _enable_peer_exchange(self) -> None:
+        """Collective: route the DP lookup through the process's peer exchange.
+        Called on every rank once the table pointers are final."""
+        from sglang.srt.layers.communication.engram_exchange import get_peer_exchange
+
+        parallel = get_parallel()
+        self._peer_exchange = get_peer_exchange(
+            rank=parallel.tp_rank,
+            world=self.tp_size,
+            broadcast=lambda obj: parallel.tp_group.broadcast_object(obj, src=0),
+            max_rows=envs.SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS.get(),
+            n_cols=self._cols_per_rank * self.tp_size,
+            dim=self.dim,
+        )
+        weight_ptr, scale_ptr = self._table_ptrs()
+        self._exchange_shard = TableShard(
+            weight_ptr=weight_ptr,
+            scale_ptr=scale_ptr,
+            row_lo=self.row_start,
+            row_hi=self.row_start + self.rows,
+            dim=self.dim,
+            block_size=FP8_BLOCK_SIZE,
+        )
+
+    @property
+    def column_sharded_under_dp(self) -> bool:
+        """Whether every DP rank is one TP rank holding whole hash columns that it
+        alone reads."""
+        parallel = get_parallel()
+        return (
+            self.tp_size > 1
+            and self._cols_per_rank is not None
+            and self.peer is None
+            and not self._shared
+            # The exchange gathers in id order; a host table that needs sorted
+            # reads keeps the collective.
+            and not self._sort_host_reads
+            and self.rows > 0
+            and parallel.attn_dp_size == self.tp_size
+            and parallel.attn_cp_size == 1
+        )
+
+    def takes_peer_exchange(
+        self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Whether this batch's lookup goes through the peer exchange; every rank
+        answers alike."""
+        return (
+            self._peer_exchange is not None
+            and forward_batch is not None
+            and self._exchange_sizes(indices, forward_batch) is not None
+        )
+
+    def _exchange_sizes(
+        self, indices: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[list[int]]:
+        """Per-rank token counts of a peer-exchange lookup, or None for the
+        collective. Decided from values every rank holds alike, so all ranks take
+        the same path."""
+        padding = forward_batch.dp_padding_mode
+        if padding is None or world_dp_gather_enabled():
+            return None
+        n = indices.shape[0]
+        if padding.is_max_len():
+            if get_global_dp_buffer_len() != self.tp_size * n:
+                return None
+            sizes = [n] * self.tp_size
+        elif is_dp_gatherv_active() and not torch.cuda.is_current_stream_capturing():
+            sizes = get_dp_global_num_tokens()
+            if not isinstance(sizes, (list, tuple)) or len(sizes) != self.tp_size:
+                return None
+            sizes = [int(size) for size in sizes]
+        else:
+            return None
+        if max(sizes) > self._peer_exchange.max_rows:
+            return None
+        return sizes
+
     def _dp_sharded_lookup(
         self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
     ) -> torch.Tensor:
         """Gather DP ranks' indices before looking up TP-sharded rows."""
         assert forward_batch is not None, "the DP engram lookup needs the batch"
+        if self._peer_exchange is not None:
+            sizes = self._exchange_sizes(indices, forward_batch)
+            if sizes is not None:
+                if sum(sizes) == 0:
+                    return self.new_rows(indices)
+                return self._peer_exchange.lookup(
+                    indices.to(torch.int64).contiguous(),
+                    sizes=sizes,
+                    shard=self._exchange_shard,
+                )
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
         sizes = (
             self._dp_sizes(indices, forward_batch) if self.lookup in exchanges else None
@@ -1475,6 +1581,40 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
 
+    def prefetch_kv(
+        self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch]
+    ) -> Optional[torch.Tensor]:
+        """wkv of this layer's rows when they come through the peer exchange, else
+        None. It reads the hash ids only, not the hidden state, so it may run ahead
+        of the layer on another stream; `forward(kv=...)` then only gates."""
+        if (
+            forward_batch is None
+            or forward_batch.engram_staged_rows is not None
+            or self.embed.staged_by_scheduler
+            or not self.embed.takes_peer_exchange(hash_ids, forward_batch)
+        ):
+            return None
+        emb = self.embed(hash_ids, forward_batch)
+        if emb.shape[0] == 0:
+            return emb
+        kv, _ = self.wkv(emb.flatten(-2))
+        return kv
+
+    def _gate(
+        self, x: torch.Tensor, kv: torch.Tensor, input_ids: torch.Tensor
+    ) -> torch.Tensor:
+        image_ids = input_ids if self.image_token_id is not None else None
+        return engram_gate(
+            x,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            self.clamp_value,
+            image_ids,
+            self.image_token_id,
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1483,9 +1623,12 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        kv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer; `kv` from `prefetch_kv` when it ran ahead."""
+        if kv is not None:
+            return x if x.shape[0] == 0 else self._gate(x, kv, input_ids)
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -1504,17 +1647,7 @@ class Engram(nn.Module):
             # empty M.
             return x
         kv, _ = self.wkv(emb.flatten(-2))
-        image_ids = input_ids if self.image_token_id is not None else None
-        return engram_gate(
-            x,
-            kv,
-            self.q_weight,
-            self.k_weight,
-            self.eps,
-            self.clamp_value,
-            image_ids,
-            self.image_token_id,
-        )
+        return self._gate(x, kv, input_ids)
 
     def embed_rows(
         self,

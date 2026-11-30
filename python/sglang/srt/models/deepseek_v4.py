@@ -3864,6 +3864,9 @@ class DeepseekV4Model(nn.Module):
                 self.hc_head_scale,
             ) = make_hc_head_params(hc_mult, config.hidden_size)
         self.engram_hasher = None
+        # Side stream of SGLANG_OPT_ENGRAM_PREFETCH, created on first use.
+        self._engram_stream: Optional[torch.cuda.Stream] = None
+        self._engram_prefetch = envs.SGLANG_OPT_ENGRAM_PREFETCH.get()
         if self.engram_layout is not None:
             self.engram_hasher = EngramHasher.from_config(
                 config,
@@ -3989,6 +3992,58 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    def _prefetch_engram_kv(
+        self,
+        hash_ids: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        *,
+        skip: bool,
+    ) -> dict[int, tuple[torch.Tensor, torch.cuda.Event]]:
+        """Layer -> (wkv output, ready event) for the Engram layers whose rows come
+        through the peer exchange, computed on a side stream ahead of the layers.
+        Every rank prefetches the same layers: the choice reads values all ranks
+        hold alike, and the exchanges keep the layer order."""
+        if (
+            not self._engram_prefetch
+            or hash_ids is None
+            or skip
+            or is_in_breakable_cuda_graph()
+        ):
+            return {}
+        main = torch.cuda.current_stream()
+        if self._engram_stream is None:
+            self._engram_stream = torch.cuda.Stream()
+        side = self._engram_stream
+        side.wait_stream(main)
+        prefetched = {}
+        with torch.cuda.stream(side):
+            for i in range(self.start_layer, self.end_layer):
+                engram = self.layers[i].engram
+                if engram is None:
+                    continue
+                kv = engram.prefetch_kv(
+                    hash_ids[:, engram.layer_hash_index], forward_batch
+                )
+                if kv is not None:
+                    ready = torch.cuda.Event()
+                    ready.record(side)
+                    prefetched[i] = (kv, ready)
+        return prefetched
+
+    @staticmethod
+    def _take_engram_kv(
+        prefetched: dict[int, tuple[torch.Tensor, torch.cuda.Event]], layer: int
+    ) -> Optional[torch.Tensor]:
+        """The prefetched wkv output of `layer`, made safe to read on this stream."""
+        entry = prefetched.pop(layer, None)
+        if entry is None:
+            return None
+        kv, ready = entry
+        stream = torch.cuda.current_stream()
+        stream.wait_event(ready)
+        kv.record_stream(stream)
+        return kv
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4073,6 +4128,11 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        engram_kv = self._prefetch_engram_kv(
+            hash_ids,
+            forward_batch,
+            skip=cp_extend or tail is not None or use_tail_graph,
+        )
         for i in range(self.start_layer, self.end_layer):
             if _is_cuda:
                 layer = self.layers[i]
@@ -4209,6 +4269,7 @@ class DeepseekV4Model(nn.Module):
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
+                    kv=self._take_engram_kv(engram_kv, i),
                 )
                 state = state.with_residual(hidden_states)
                 if _is_cuda:

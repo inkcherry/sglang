@@ -21,7 +21,7 @@ defaults:
 |---|---|---|
 | `placement` | Where do the rows live? | `gpu` (default): device memory. `cpu`: pinned host memory, which the GPU reads in place; the HBM goes to the KV cache. |
 | `replication` | How many copies are there? | `none` (default): one table, its rows split across the TP group. `per_node`: each node holds the whole table, mapped by all of its ranks. |
-| `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. |
+| `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. `peer_exchange`: under DP attention on ROCm, the ranks swap hash ids and rows through a MORI symmetric window, with no collective (see below). |
 
 The configuration is logged at startup as `DeepSeek-V4.1 Engram tables: ...`, and the lookup
 `auto` resolves to, once the model is built, as `Engram lookup auto -> ...`.
@@ -88,6 +88,28 @@ all-reduce for prefill, a reduce-scatter for decode), and an explicit `reduce_sc
 `all_to_all` applies to prefill and decode alike. Without DP attention the lookup is always an
 all-reduce.
 
+## `peer_exchange`
+
+On ROCm, `peer_exchange` replaces the collective of a DP-attention lookup with direct stores
+between the GPUs of the TP group, through a MORI cco symmetric window: each rank sends the owner
+of each hash column its tokens' ids, each owner looks them up in its shard and stores the rows into
+the requesting rank's window, and the requester waits for its rows. Only the rows a rank needs
+move, and no collective runs. On four gfx1250 GPUs, a lookup of 16 tokens per rank took 17.6 us
+against 110 us for the collective path, and 96 tokens per rank 20.6 us.
+
+`auto` does not pick it; set `{"lookup": "peer_exchange"}`. A batch of more than
+`SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS` tokens per rank (default 16384, the prefill chunk)
+takes the collective, as does a batch whose per-rank counts are not known on every rank.
+
+Because an Engram layer's rows depend only on the token ids, not on the hidden state,
+`SGLANG_OPT_ENGRAM_PREFETCH=1` additionally runs every Engram layer's lookup and its key/value
+projection on a side stream at the start of the forward step; each layer then only applies its
+gate. With both, DeepSeek-V4.1-Flash on four gfx1250 GPUs (EP4, DP attention, agentic replay at 64
+concurrent sessions) spent 3.2% less server time per new prefill token and 2.5% less per decode
+step than with `auto`. Prefetching holds every Engram layer's key/value projection from the start
+of the step, one layer more than the in-place lookup holds at a time: on DeepSeek-V4.1-Flash,
+tokens x 25,600 x 2 bytes, about 210 MiB for a 4,096-token prefill chunk.
+
 ## Requirements and limits
 
 - **`placement` `cpu`**: host RAM for the whole table across the node's ranks, and a longer load.
@@ -98,6 +120,10 @@ all-reduce.
   namespace. This mapping usually gets no huge pages unless shmem transparent huge pages are on.
 - **`lookup` `reduce_scatter` or `all_to_all`**: DP attention on CUDA; `all_to_all` also needs the
   hash columns to divide over `--tp-size`.
+- **`lookup` `peer_exchange`**: ROCm with a MORI build that has cco, DP attention with one DP rank
+  per TP rank, no context parallelism, and the hash columns dividing over `--tp-size`. Each rank
+  maps a window of about 390 MiB (default row limit), plus a 200 MiB output buffer. Host tables
+  that need sorted reads on GPUs without address translation keep the collective, with a warning.
 - **`lookup` `peer_read`**: CUDA with peer access between the GPUs (POSIX handles within a node,
   fabric handles across an NVLink domain); `auto` takes it only over NVLink. Each GPU holds
   `1 / tp_size` of the table. With TP1 there is no peer, and the setting has no effect.
